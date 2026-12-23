@@ -1,66 +1,130 @@
-import os
-from PIL import Image, ImageDraw, ImageFont
+import re
+import argparse
+from statistics import median
+from pathlib import Path, PureWindowsPath
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 
-# Путь к файлу с именами и изображением
-names_file = 'invitation_names.txt'
-image_file = 'invitation.jpg'
-output_dir = 'invitations'
-font_path = 'Book_Antiqua_Italic.ttf'  # Путь к шрифту
 
-# Размер изображения в миллиметрах и разрешение
-width_mm, height_mm = 209.97, 260.01
-resolution = 300  # dpi
+def read_settings(env_file):
+    settings = {}
+    for line_number, line in enumerate(env_file.read_text(encoding='utf-8-sig').splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        key, separator, value = line.partition('=')
+        if not separator or not key.strip():
+            raise ValueError(f'строка {line_number} должна иметь формат ИМЯ=значение')
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        settings[key.strip()] = value
+    return settings
 
-# Конвертация миллиметров в пиксели
-mm_to_pixels = lambda mm: int(mm / 25.4 * resolution)
-width_px = mm_to_pixels(width_mm)
-height_px = mm_to_pixels(height_mm)
 
-# Создаём папку для сохранения, если её нет
-if not os.path.exists(output_dir):
-    os.makedirs(output_dir)
+def find_name_line(grayscale):
+    """Найти контрастную горизонтальную линию в центральной части шаблона."""
+    width, height = grayscale.size
+    pixels = grayscale.load()
+    sample_columns = range(width // 4, max(width // 4 + 1, 3 * width // 4), max(1, width // 80))
+    background_offset = 12
+    candidates = []
 
-# Загружаем список имён из файла (имена в столбец)
-with open(names_file, 'r', encoding='utf-8') as file:
-    names = file.read().splitlines()
+    for y in range(max(height // 5, background_offset), min(4 * height // 5, height - background_offset)):
+        brighter = []
+        darker = []
+        for x in sample_columns:
+            current = pixels[x, y]
+            above = pixels[x, y - background_offset]
+            below = pixels[x, y + background_offset]
+            if current >= max(above, below) + 20:
+                brighter.append(current - max(above, below))
+            elif current <= min(above, below) - 20:
+                darker.append(min(above, below) - current)
 
-# Загружаем изображение
-image = Image.open(image_file)
-image = image.resize((width_px, height_px))  # Изменяем размер в пикселях
+        # У линии контраст сохраняется почти по всей ширине, включая фон
+        # по обе стороны от неё. Обычная строка текста содержит пробелы.
+        for contrasts in (brighter, darker):
+            if len(contrasts) >= 0.9 * len(sample_columns):
+                candidates.append((y, median(contrasts)))
 
-# Загружаем шрифт Book Antiqua
-font_size = 80  # Размер шрифта
-font = ImageFont.truetype(font_path, font_size)
+    if not candidates or candidates[-1][0] - candidates[0][0] > background_offset:
+        return None
 
-# Параметры для размещения текста на изображении
-text_y_position = 1810  # Вертикальная позиция текста
-# text_color = (255, 0, 0)  # Красный цвет текста (RGB)
-text_color = (0, 68, 125)  # Синий цвет текста (RGB)
+    return max(candidates, key=lambda candidate: candidate[1])[0]
 
-# Функция для центрирования текста по горизонтали
-def get_centered_position(text, font, image_width):
-    # textbbox возвращает координаты рамки, обрамляющей текст (x0, y0, x1, y1)
-    text_bbox = ImageDraw.Draw(image).textbbox((0, 0), text, font=font)
-    text_width = text_bbox[2] - text_bbox[0]  # Ширина текста
-    centered_x_position = (image_width - text_width) // 2
-    return centered_x_position
 
-# Проходим по списку имён и добавляем их на изображение
-for name in names:
-    # Копируем изображение для каждого имени
-    img_copy = image.copy()
-    draw = ImageDraw.Draw(img_copy)
-    
-    # Рассчитываем позицию для центрирования текста
-    text_x_position = get_centered_position(name, font, width_px)
-    
-    # Размещаем имя на изображении
-    draw.text((text_x_position, text_y_position), name, fill=text_color, font=font)
-    
-    # Преобразуем имя для файла: убираем пробелы и заменяем на _
-    file_name = name.replace(' ', '_').replace('ь', '').replace('ё', 'е')
-    
-    # Сохраняем изображение с именем
-    img_copy.save(os.path.join(output_dir, f'{file_name}.jpeg'))
+def main():
+    parser = argparse.ArgumentParser(description='Генерация именных приглашений.')
+    parser.add_argument('image', nargs='?', help='Файл шаблона для этого запуска')
+    parser.add_argument(
+        '--text-y', type=int,
+        help='Вертикальная координата ФИО после масштабирования, если в шаблоне нет линии',
+    )
+    args = parser.parse_args()
 
-print("Готово! Все изображения сохранены в папке invitations.")
+    env_file = Path(__file__).resolve().with_name('.env')
+    try:
+        settings = read_settings(env_file)
+        resolution = int(settings['DPI'])
+        width_px = int(float(settings['WIDTH_MM']) / 25.4 * resolution)
+        height_px = int(float(settings['HEIGHT_MM']) / 25.4 * resolution)
+        font_size = int(settings['FONT_SIZE'])
+        name_offset_above_line = int(settings['TEXT_OFFSET_ABOVE_LINE'])
+        light_background_color = ImageColor.getcolor(settings['TEXT_COLOR_LIGHT_BACKGROUND'], 'RGB')
+        dark_background_color = ImageColor.getcolor(settings['TEXT_COLOR_DARK_BACKGROUND'], 'RGB')
+        text_y = settings.get('TEXT_Y', '')
+        text_y_position = args.text_y if args.text_y is not None else (int(text_y) if text_y else None)
+        if min(resolution, width_px, height_px, font_size) <= 0:
+            raise ValueError('размеры изображения, DPI и FONT_SIZE должны быть положительными')
+        if name_offset_above_line < 0:
+            raise ValueError('TEXT_OFFSET_ABOVE_LINE должен быть неотрицательным')
+        image_path = Path(args.image) if args.image else env_file.parent / settings['IMAGE_FILE']
+        font_path = env_file.parent / settings['FONT_FILE']
+        output = env_file.parent / settings['OUTPUT_DIR']
+        invitation_text = settings.get('INVITATION_TEXT', '')
+        if invitation_text:
+            names = [invitation_text]
+        else:
+            names_path = env_file.parent / settings['NAMES_FILE']
+            names = names_path.read_text(encoding='utf-8').splitlines()
+    except KeyError as error:
+        parser.error(f'В .env отсутствует параметр {error.args[0]}.')
+    except (OSError, ValueError, OverflowError) as error:
+        parser.error(f'Ошибка загрузки настроек из .env: {error}')
+
+    with Image.open(image_path) as source:
+        image = source.resize((width_px, height_px)).convert('RGB')
+    grayscale = image.convert('L')
+
+    if text_y_position is None:
+        line_y = find_name_line(grayscale)
+        if line_y is None:
+            parser.error('Не удалось однозначно определить линию для ФИО. Задайте TEXT_Y в .env.')
+        text_y_position = line_y - name_offset_above_line
+    if not 0 <= text_y_position < height_px:
+        parser.error(f'Координата ФИО должна быть от 0 до {height_px - 1}.')
+
+    background_y = min(text_y_position + font_size // 2, height_px - 1)
+    background = grayscale.getpixel((width_px // 2, background_y))
+    text_color = dark_background_color if background < 128 else light_background_color
+    font = ImageFont.truetype(str(font_path), font_size)
+    output.mkdir(parents=True, exist_ok=True)
+
+    for name in names:
+        img_copy = image.copy()
+        draw = ImageDraw.Draw(img_copy)
+        left, _, right, _ = draw.textbbox((0, 0), name, font=font)
+        text_x_position = (width_px - (right - left)) // 2
+        draw.text((text_x_position, text_y_position), name, fill=text_color, font=font)
+
+        file_name = name.replace(' ', '_').replace('ь', '').replace('ё', 'е')
+        file_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', file_name)
+        if PureWindowsPath(f'{file_name}.jpeg').is_reserved():
+            file_name = f'_{file_name}'
+        img_copy.save(output / f'{file_name}.jpeg')
+
+    print(f'Готово! Все изображения сохранены в папке {output}.')
+
+
+if __name__ == '__main__':
+    main()
