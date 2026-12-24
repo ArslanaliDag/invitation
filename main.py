@@ -55,7 +55,7 @@ def find_name_line(grayscale):
 
 def main():
     parser = argparse.ArgumentParser(description='Генерация именных приглашений.')
-    parser.add_argument('image', nargs='?', help='Файл шаблона для этого запуска')
+    parser.add_argument('image', nargs='?', help='Путь к шаблону или имя файла из папки шаблонов')
     parser.add_argument(
         '--text-y', type=int,
         help='Вертикальная координата ФИО после масштабирования, если в шаблоне нет линии',
@@ -78,7 +78,10 @@ def main():
             raise ValueError('размеры изображения, DPI и FONT_SIZE должны быть положительными')
         if name_offset_above_line < 0:
             raise ValueError('TEXT_OFFSET_ABOVE_LINE должен быть неотрицательным')
-        image_path = Path(args.image) if args.image else env_file.parent / settings['IMAGE_FILE']
+        default_image_path = env_file.parent / settings['IMAGE_FILE']
+        image_path = Path(args.image) if args.image else default_image_path
+        if args.image and image_path.parent == Path('.') and not image_path.is_file():
+            image_path = default_image_path.parent / image_path
         font_path = env_file.parent / settings['FONT_FILE']
         output = env_file.parent / settings['OUTPUT_DIR']
         invitation_text = settings.get('INVITATION_TEXT', '')
